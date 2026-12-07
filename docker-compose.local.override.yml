@@ -1,0 +1,12 @@
+# Local data mounts with the native AMD64/ARM64 plugin images:
+# Uses the same version as production; Docker chooses the host architecture.
+services:
+  sonarqube:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-sonarqube:26.8.0.126808
+    platform: ${DEPLOY_PLATFORM:-}
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "false"
+      SONAR_SEARCH_JAVAADDITIONALOPTS: ""
+    volumes:
+      - "${CMDB_LOCAL_DATA_DIR:-/private/tmp/go-cmdb-data}/sonarqube-data:/opt/sonarqube/data"
+      - "${CMDB_LOCAL_DATA_DIR:-/private/tmp/go-cmdb-data}/sonarqube-logs:/opt/sonarqube/logs"

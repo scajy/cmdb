@@ -1,0 +1,263 @@
+services:
+  cmdb-mysql:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/mysql:5.7
+    platform: linux/amd64
+    container_name: cmdb-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+    environment:
+      TZ: Asia/Shanghai
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    ports:
+      - "3306:3306"
+    volumes:
+      - "${CMDB_DATA_DIR:-/data}/mysql:/var/lib/mysql"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - cmdb-net
+
+  cmdb-redis:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/redis:7.0-alpine
+    platform: ${DEPLOY_PLATFORM:-}
+    container_name: cmdb-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD}
+    environment:
+      TZ: Asia/Shanghai
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      - "6379:6379"
+    volumes:
+      - "${CMDB_DATA_DIR:-/data}/redis:/data"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    networks:
+      - cmdb-net
+
+  sonarqube-db:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/postgres:15-alpine
+    platform: ${DEPLOY_PLATFORM:-}
+    container_name: cmdb-sonarqube-db
+    restart: unless-stopped
+    # CentOS hosts with an old Docker/libseccomp combination can reject the
+    # hard-link syscall PostgreSQL uses while creating WAL files. Keep this
+    # scoped to the database container and make it configurable in .env.
+    security_opt:
+      - "${SONARQUBE_POSTGRES_SECURITY_OPT:-seccomp=unconfined}"
+    environment:
+      POSTGRES_DB: ${SONARQUBE_POSTGRES_DB}
+      POSTGRES_USER: ${SONARQUBE_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${SONARQUBE_POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - "${SONARQUBE_POSTGRES_DATA_SOURCE:-sonarqube-postgres-data}:/var/lib/postgresql/data${SONARQUBE_POSTGRES_VOLUME_SUFFIX:-}"
+    healthcheck:
+      # 不绑定 POSTGRES_DB：旧数据卷可能尚未创建新的 sonar 库，启动脚本会在服务就绪后幂等创建。
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      - cmdb-net
+
+  sonarqube:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-sonarqube:26.8.0.126808
+    platform: ${DEPLOY_PLATFORM:-}
+    container_name: cmdb-sonarqube
+    restart: unless-stopped
+    stop_grace_period: 1h
+    depends_on:
+      sonarqube-db:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://${SONARQUBE_POSTGRES_HOST:-sonarqube-db}:${SONARQUBE_POSTGRES_PORT:-5432}/${SONARQUBE_POSTGRES_DB}
+      SONAR_JDBC_USERNAME: ${SONARQUBE_POSTGRES_USER}
+      SONAR_JDBC_PASSWORD: ${SONARQUBE_POSTGRES_PASSWORD}
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: ${SONAR_ES_BOOTSTRAP_CHECKS_DISABLE:-false}
+    ports:
+      - "9000:9000"
+    volumes:
+      - "${CMDB_DATA_DIR:-/data}/sonarqube-data:/opt/sonarqube/data:${SONARQUBE_VOLUME_SELINUX_LABEL-Z}"
+      - "${CMDB_DATA_DIR:-/data}/sonarqube-logs:/opt/sonarqube/logs:${SONARQUBE_VOLUME_SELINUX_LABEL-Z}"
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+      nproc:
+        soft: 8192
+        hard: 8192
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 60s
+    networks:
+      - cmdb-net
+
+  victoriametrics:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/victoria-metrics:v1.156.0
+    container_name: cmdb-victoriametrics
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/victoria-metrics-data
+      - -retentionPeriod=30d
+      - -selfScrapeInterval=15s
+      - -promscrape.config=/etc/victoriametrics/scrape.yml
+      - -promscrape.configCheckInterval=30s
+      - -promscrape.httpSDCheckInterval=30s
+    environment:
+      CMDB_METRICS_DISCOVERY_URL: http://cmdb-api:3000/api/v1/monitor/agent/targets
+      CMDB_AGENT_HEARTBEAT_TOKEN: ${CMDB_AGENT_HEARTBEAT_TOKEN}
+    ports:
+      - "8428:8428"
+    volumes:
+      - ./victoriametrics:/etc/victoriametrics:ro
+      - "${CMDB_DATA_DIR:-/data}/victoriametrics:/victoria-metrics-data"
+    networks:
+      - cmdb-net
+
+  victorialogs:
+    image: quay.io/victoriametrics/victoria-logs:v1.54.0
+    container_name: cmdb-victorialogs
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/victoria-logs-data
+      - -retentionPeriod=7d
+    ports:
+      - "${VICTORIALOGS_BIND_IP:-0.0.0.0}:9428:9428"
+    volumes:
+      - "${CMDB_DATA_DIR:-/data}/victorialogs:/victoria-logs-data"
+    networks:
+      - cmdb-net
+
+  cmdb-win:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-win:v1.1.0
+    platform: ${CMDB_WIN_PLATFORM:-${DEPLOY_PLATFORM:-}}
+    container_name: cmdb-win
+    restart: unless-stopped
+    environment:
+      GUACD_ADDRESS: 127.0.0.1:4822
+      JSON_SECRET_KEY: ${BROWSER_RDP_JSON_AUTH_SECRET}
+    ports:
+      - "8099:8080"
+    volumes:
+      - "${CMDB_DATA_DIR:-/data}/rdp-recordings:/var/lib/guacamole/recordings"
+      - "${CMDB_DATA_DIR:-/data}/rdp-recordings:/opt/cmdb-win/guacd-root/var/lib/guacamole/recordings"
+      - "${CMDB_DATA_DIR:-/data}/rdp-drives:/var/lib/guacamole/drives"
+      - "${CMDB_DATA_DIR:-/data}/rdp-drives:/opt/cmdb-win/guacd-root/var/lib/guacamole/drives"
+    networks:
+      - cmdb-net
+
+  cmdb-api:
+    image: ${CMDB_API_IMAGE}
+    platform: ${DEPLOY_PLATFORM:-}
+    container_name: cmdb-api
+    restart: unless-stopped
+    depends_on:
+      cmdb-mysql:
+        condition: service_healthy
+      cmdb-redis:
+        condition: service_healthy
+      victoriametrics:
+        condition: service_started
+      cmdb-win:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      HOST: 0.0.0.0
+      PORT: 3000
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN}
+      JWT_SECRET: ${JWT_SECRET}
+      CREDENTIAL_SECRET: ${CREDENTIAL_SECRET}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES}
+      REDIS_ENABLED: "true"
+      REDIS_HOST: cmdb-redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_DB: ${REDIS_DB:-0}
+      BROWSER_RDP_ENABLED: "true"
+      BROWSER_RDP_GATEWAY_URL: "http://${SERVER_IP}:8099/guacamole/?data={json_auth_data}#/client/{client_id}"
+      BROWSER_RDP_LOGOUT_URL: "http://${SERVER_IP}:8099/guacamole/#/logout"
+      BROWSER_RDP_LAUNCH_METHOD: GET
+      BROWSER_RDP_JSON_AUTH_SECRET: ${BROWSER_RDP_JSON_AUTH_SECRET}
+      BROWSER_RDP_SESSION_TTL_SECONDS: ${BROWSER_RDP_SESSION_TTL_SECONDS:-300}
+      BROWSER_RDP_RECORDING_PATH: /app/runtime/rdp-recordings
+      BROWSER_RDP_DRIVE_PATH: /app/runtime/rdp-drives
+      DB_HOST: cmdb-mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE}
+      DB_USER: ${MYSQL_USER}
+      DB_PASSWORD: ${MYSQL_PASSWORD}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      DB_CHARSET: utf8mb4
+      DB_LOC: Asia/Shanghai
+      CMDB_CONFIG_PATH: /app/runtime/config.yaml
+      CMDB_AGENT_PUBLIC_BASE_URL: ${CMDB_PUBLIC_BASE_URL}
+      CMDB_AGENT_ADVERTISE_HOST: ${SERVER_IP}
+      CMDB_AGENT_HEARTBEAT_TOKEN: ${CMDB_AGENT_HEARTBEAT_TOKEN}
+      CMDB_AGENT_HEARTBEAT_INTERVAL: ${CMDB_AGENT_HEARTBEAT_INTERVAL:-30s}
+      CMDB_AGENT_COLLECT_INTERVAL: ${CMDB_AGENT_COLLECT_INTERVAL}
+      VICTORIAMETRICS_CONFIG_PATH: /app/docker/victoriametrics/scrape.yml
+      CMDB_VICTORIALOGS_WRITE_URL: ${CMDB_VICTORIALOGS_WRITE_URL-${CMDB_VICTORIALOGS_URL:-http://victorialogs:9428}}
+      CMDB_VICTORIAMETRICS_QUERY_URL: ${CMDB_VICTORIAMETRICS_QUERY_URL-http://victoriametrics:8428}
+      VICTORIAMETRICS_RELOAD_URL: http://victoriametrics:8428/-/reload
+      PIPELINE_RUNNER_IMAGE: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-build:v1.0
+      PIPELINE_RUNNER_PLATFORM: ${CMDB_RUNNER_PLATFORM:-}
+      PIPELINE_RUNNER_NETWORK: ${CMDB_NETWORK_NAME:-go-cmdb_cmdb-net}
+    ports:
+      - "${API_PORT:-3000}:3000"
+    volumes:
+      - ./victoriametrics:/app/docker/victoriametrics
+      - ./runtime:/app/runtime
+      - /var/run/docker.sock:/var/run/docker.sock
+      - "${CMDB_DATA_DIR:-/data}/uploads:/app/uploads"
+      - "${CMDB_DATA_DIR:-/data}/rdp-recordings:/app/runtime/rdp-recordings:ro"
+      - "${CMDB_DATA_DIR:-/data}/rdp-drives:/app/runtime/rdp-drives"
+    networks:
+      - cmdb-net
+
+  cmdb-web:
+    image: ${CMDB_WEB_IMAGE}
+    platform: ${DEPLOY_PLATFORM:-}
+    container_name: cmdb-web
+    restart: unless-stopped
+    depends_on:
+      cmdb-api:
+        condition: service_started
+    ports:
+      - "${WEB_PORT:-80}:80"
+    networks:
+      - cmdb-net
+
+networks:
+  cmdb-net:
+    name: ${CMDB_NETWORK_NAME:-go-cmdb_cmdb-net}
+    driver: bridge
+
+volumes:
+  sonarqube-postgres-data:
+    name: ${SONARQUBE_POSTGRES_VOLUME_NAME:-go-cmdb_cmdb-sonarqube-postgres-data}
+    driver: local

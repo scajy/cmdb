@@ -1,0 +1,84 @@
+# Local development: API/Web/MySQL/Redis run on the host.
+services:
+  sonarqube-db:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/postgres:15-alpine
+    container_name: cmdb-sonarqube-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SONARQUBE_POSTGRES_DB:?}
+      POSTGRES_USER: ${SONARQUBE_POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${SONARQUBE_POSTGRES_PASSWORD:?}
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: ["sonarqube-postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+  sonarqube:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-sonarqube:26.8.0.126808
+    container_name: cmdb-sonarqube
+    restart: unless-stopped
+    depends_on:
+      sonarqube-db: {condition: service_healthy}
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://sonarqube-db:5432/${SONARQUBE_POSTGRES_DB}
+      SONAR_JDBC_USERNAME: ${SONARQUBE_POSTGRES_USER}
+      SONAR_JDBC_PASSWORD: ${SONARQUBE_POSTGRES_PASSWORD}
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "false"
+    ports: ["127.0.0.1:9000:9000"]
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-logs:/opt/sonarqube/logs
+    ulimits:
+      nofile: {soft: 131072, hard: 131072}
+      nproc: {soft: 8192, hard: 8192}
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"]
+      interval: 15s
+      timeout: 10s
+      start_period: 60s
+      retries: 40
+  victoriametrics:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/victoria-metrics:v1.156.0
+    container_name: cmdb-victoriametrics
+    restart: unless-stopped
+    ports: ["127.0.0.1:8428:8428"]
+    command:
+      - -storageDataPath=/victoria-metrics-data
+      - -retentionPeriod=30d
+      - -selfScrapeInterval=15s
+      - -promscrape.config=/etc/victoriametrics/scrape.yml
+      - -promscrape.configCheckInterval=30s
+      - -promscrape.httpSDCheckInterval=30s
+    environment:
+      CMDB_METRICS_DISCOVERY_URL: http://host.docker.internal:3000/api/v1/monitor/agent/targets
+      CMDB_AGENT_HEARTBEAT_TOKEN: ${CMDB_AGENT_HEARTBEAT_TOKEN:?}
+    volumes:
+      - victoriametrics-data:/victoria-metrics-data
+      - ./victoriametrics:/etc/victoriametrics:ro
+  victorialogs:
+    image: quay.io/victoriametrics/victoria-logs:v1.54.0
+    container_name: cmdb-victorialogs
+    restart: unless-stopped
+    ports: ["127.0.0.1:9428:9428"]
+    command: ["-storageDataPath=/victoria-logs-data", "-retentionPeriod=7d"]
+    volumes: ["victorialogs-data:/victoria-logs-data"]
+  cmdb-win:
+    image: registry.cn-chengdu.aliyuncs.com/sc_cd/cmdb-win:v1.1.0
+    container_name: cmdb-win
+    restart: unless-stopped
+    environment:
+      GUACD_ADDRESS: 127.0.0.1:4822
+      JSON_SECRET_KEY: ${BROWSER_RDP_JSON_AUTH_SECRET:?}
+    ports: ["127.0.0.1:8099:8080"]
+    volumes:
+      - ../backend/runtime/rdp-recordings:/var/lib/guacamole/recordings
+      - ../backend/runtime/rdp-recordings:/opt/cmdb-win/guacd-root/var/lib/guacamole/recordings
+      - ../backend/runtime/rdp-drives:/var/lib/guacamole/drives
+volumes:
+  sonarqube-postgres:
+  sonarqube-data:
+  sonarqube-logs:
+  victoriametrics-data:
+  victorialogs-data:
