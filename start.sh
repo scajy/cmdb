@@ -1253,12 +1253,79 @@ fi
 (( REQUESTED_WEB_PORT >= 1 && REQUESTED_WEB_PORT <= 65535 )) || die "前端端口范围必须是 1-65535。"
 initialize_env_defaults() (
   umask 077
-  local template="${BASE_DIR}/.env.example" input="${ENV_FILE}"
+  local template="${BASE_DIR}/.env.example"
+  if [[ ! -f "${template}" ]]; then
+    template="$(mktemp)"
+    trap 'rm -f -- "${template}"' EXIT
+    cat > "${template}" <<'CMDB_DEFAULT_ENV'
+COMPOSE_PROJECT_NAME=go-cmdb
+CMDB_DATA_DIR=/data
+CMDB_DATA_DIR_MODE=0777
+CMDB_API_IMAGE=cmdb-api:local
+CMDB_WEB_IMAGE=cmdb-web:local
+DEPLOY_PLATFORM=
+CMDB_WIN_PLATFORM=
+CMDB_RUNNER_PLATFORM=
+PULL_BUSINESS_IMAGES=true
+DOCKER_RETRY_COUNT=3
+WEB_PORT=80
+API_PORT=3000
+SERVER_IP=127.0.0.1
+FRONTEND_ORIGIN=http://127.0.0.1
+CMDB_PUBLIC_BASE_URL=http://127.0.0.1:3000
+CMDB_AGENT_BASE_URL=http://127.0.0.1:3000
+CMDB_AGENT_VICTORIAMETRICS_URL=http://127.0.0.1:8428
+CMDB_VICTORIAMETRICS_QUERY_URL=http://victoriametrics:8428
+CMDB_VICTORIALOGS_URL=
+VICTORIALOGS_BIND_IP=0.0.0.0
+MYSQL_DATABASE=go-cmdb
+MYSQL_USER=cmdb
+MYSQL_ROOT_PASSWORD=cmdb-mysql-root-AUTO
+MYSQL_PASSWORD=cmdb-mysql-AUTO
+MYSQL_START_TIMEOUT_SECONDS=300
+REDIS_PASSWORD=cmdb-redis-AUTO
+REDIS_DB=0
+SONARQUBE_POSTGRES_HOST=sonarqube-db
+SONARQUBE_POSTGRES_PORT=5432
+SONARQUBE_POSTGRES_DB=sonar
+SONARQUBE_POSTGRES_USER=sonar
+SONARQUBE_POSTGRES_PASSWORD=cmdb-sonar-AUTO
+SONARQUBE_POSTGRES_DATA_SOURCE=
+SONARQUBE_POSTGRES_VOLUME_NAME=go-cmdb_cmdb-sonarqube-postgres-data
+SONARQUBE_POSTGRES_VOLUME_SUFFIX=
+SONARQUBE_POSTGRES_SECURITY_OPT=seccomp=unconfined
+SONARQUBE_VOLUME_SELINUX_LABEL=Z
+SONARQUBE_VM_MAX_MAP_COUNT=1048576
+SONARQUBE_SYSCTL_PERSIST=true
+SONARQUBE_SYSCTL_FILE=/etc/sysctl.d/99-cmdb-sonarqube.conf
+SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=false
+CMDB_NETWORK_NAME=go-cmdb_cmdb-net
+AUTO_IMPORT_ON_START=true
+FORCE_IMPORT=false
+KEEP_ONLY_ADMIN=true
+ADMIN_PASSWORD=admin
+ADMIN_EMAIL=
+ADMIN_PHONE=
+RESET_ADMIN_PASSWORD_AFTER_BOOT=true
+JWT_SECRET=cmdb-jwt-AUTO
+CREDENTIAL_SECRET=cmdb-credential-AUTO
+JWT_TTL_MINUTES=1440
+BROWSER_RDP_JSON_AUTH_SECRET=AUTO
+BROWSER_RDP_SESSION_TTL_SECONDS=300
+CMDB_AGENT_HEARTBEAT_TOKEN=cmdb-agent-AUTO
+CMDB_AGENT_HEARTBEAT_INTERVAL=30s
+CMDB_AGENT_COLLECT_INTERVAL=15s
+CMDB_DEFAULT_ENV
+  fi
+  initialize_env_from_template "${template}"
+)
+
+initialize_env_from_template() (
+  local template="$1" input="${ENV_FILE}"
   local key marker suffix tmp target containers volumes
   local keys=(MYSQL_ROOT_PASSWORD MYSQL_PASSWORD REDIS_PASSWORD SONARQUBE_POSTGRES_PASSWORD ADMIN_PASSWORD JWT_SECRET CREDENTIAL_SECRET BROWSER_RDP_JSON_AUTH_SECRET CMDB_AGENT_HEARTBEAT_TOKEN)
   local pending=()
   [[ -f "${input}" ]] || input="${template}"
-  [[ -f "${input}" ]] || die "首次安装需要 .env.example；升级请恢复原 .env。"
   source "${input}"
   for key in "${keys[@]}"; do
     if [[ "${key}" == ADMIN_PASSWORD && ( -z "${ADMIN_PASSWORD:-}" || "${ADMIN_PASSWORD}" == cmdb-admin-AUTO ) ]]; then

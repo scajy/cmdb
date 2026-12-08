@@ -456,6 +456,7 @@ DROP TABLE IF EXISTS `cloud_hosts`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
 CREATE TABLE `cloud_hosts` (
+  `provider_network` text DEFAULT NULL,
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
   `hostname` varchar(120) NOT NULL,
   `ip` varchar(64) NOT NULL,
