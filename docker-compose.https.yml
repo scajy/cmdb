@@ -1,0 +1,15 @@
+services:
+  cmdb-web:
+    ports:
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN}
+    volumes:
+      - "${HTTPS_CERT_FILE}:/etc/nginx/tls/fullchain.pem:ro"
+      - "${HTTPS_KEY_FILE}:/etc/nginx/tls/privkey.pem:ro"
+      - "./web-https.sh:/opt/cmdb/web-https.sh:ro"
+    command: ["/bin/sh", "/opt/cmdb/web-https.sh"]
+  cmdb-api:
+    environment:
+      BROWSER_RDP_GATEWAY_URL: "${FRONTEND_ORIGIN}/guacamole/?data={json_auth_data}#/client/{client_id}"
+      BROWSER_RDP_LOGOUT_URL: "${FRONTEND_ORIGIN}/guacamole/#/logout"

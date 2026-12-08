@@ -162,7 +162,11 @@ update_env_value() {
 }
 
 compose_cmd() {
-  "${COMPOSE_COMMAND[@]}" --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" "$@"
+  local files=(-f "${COMPOSE_FILE}")
+  if [[ "${HTTPS_ENABLED:-false}" == true ]]; then
+    files+=(-f "${BASE_DIR}/docker-compose.https.yml")
+  fi
+  "${COMPOSE_COMMAND[@]}" --env-file "${ENV_FILE}" "${files[@]}" "$@"
 }
 
 data_directory_has_content() {
@@ -693,9 +697,15 @@ check_all_services() {
 
 wait_for_web_api() {
   local deadline=$((SECONDS + 120))
+  local origin=http://127.0.0.1
+  local probe=(wget -q -T 4)
+  if [[ "${HTTPS_ENABLED:-false}" == true ]]; then
+    origin=https://127.0.0.1
+    probe+=(--no-check-certificate) # Internal readiness probe uses the loopback address.
+  fi
   while (( SECONDS < deadline )); do
-    if compose_cmd exec -T cmdb-web wget -q -T 4 -O /dev/null http://127.0.0.1/ &&
-       compose_cmd exec -T cmdb-web wget -q -T 4 -O - http://127.0.0.1/api/v1/health |
+    if compose_cmd exec -T cmdb-web "${probe[@]}" -O /dev/null "${origin}/" &&
+       compose_cmd exec -T cmdb-web "${probe[@]}" -O - "${origin}/api/v1/health" |
          grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
       return 0
     fi
@@ -710,11 +720,11 @@ print_summary() {
   printf '✓ 所有服务启动成功!\n'
   printf '========================================%s\n' "${COLOR_RESET}"
   printf '\n访问地址:\n'
-  printf '  前端:       %shttp://%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${WEB_PORT}" "${COLOR_RESET}"
+  printf '  前端:       %s%s%s\n' "${COLOR_GREEN}" "${FRONTEND_ORIGIN}" "${COLOR_RESET}"
   printf '  API:        %shttp://%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${API_PORT}" "${COLOR_RESET}"
   printf '  VictoriaMetrics: %shttp://%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${VICTORIAMETRICS_PORT}" "${COLOR_RESET}"
   printf '  SonarQube:  %shttp://%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${SONARQUBE_PORT}" "${COLOR_RESET}"
-  printf '  Windows远程: %shttp://%s:%s/guacamole/%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${GUACAMOLE_PORT}" "${COLOR_RESET}"
+  printf '  Windows远程: %s%s/guacamole/%s\n' "${COLOR_GREEN}" "${rdp_origin}" "${COLOR_RESET}"
   printf '\n数据库连接:\n'
   printf '  MySQL:      %s%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${MYSQL_PORT}" "${COLOR_RESET}"
   printf '  PostgreSQL: %s%s:%s%s\n' "${COLOR_GREEN}" "${SERVER_ADDRESS}" "${POSTGRES_PORT}" "${COLOR_RESET}"
@@ -783,8 +793,8 @@ generate_runtime_config() (
   db_user="$(yaml_quote "${MYSQL_USER}")"
   db_password="$(yaml_quote "${MYSQL_PASSWORD}")"
   heartbeat_token="$(yaml_quote "${CMDB_AGENT_HEARTBEAT_TOKEN}")"
-  browser_rdp_gateway_url="$(yaml_quote "http://${SERVER_IP}:${GUACAMOLE_PORT}/guacamole/?data={json_auth_data}#/client/{client_id}")"
-  browser_rdp_logout_url="$(yaml_quote "http://${SERVER_IP}:${GUACAMOLE_PORT}/guacamole/#/logout")"
+  browser_rdp_gateway_url="$(yaml_quote "${rdp_origin}/guacamole/?data={json_auth_data}#/client/{client_id}")"
+  browser_rdp_logout_url="$(yaml_quote "${rdp_origin}/guacamole/#/logout")"
   browser_rdp_json_secret="$(yaml_quote "${BROWSER_RDP_JSON_AUTH_SECRET}")"
 
   cat > "${config_file}" <<YAML
@@ -1269,6 +1279,12 @@ CMDB_RUNNER_PLATFORM=
 PULL_BUSINESS_IMAGES=true
 DOCKER_RETRY_COUNT=3
 WEB_PORT=80
+# 可选 HTTPS：取消以下四行注释，按域名配置 PEM 证书链和私钥。
+# 相对路径以部署目录为准。HTTP 端口会自动跳转到 HTTPS。
+# HTTPS_ENABLED=true
+# HTTPS_PORT=443
+# HTTPS_CERT_FILE=./certs/fullchain.pem
+# HTTPS_KEY_FILE=./certs/privkey.pem
 API_PORT=3000
 SERVER_IP=127.0.0.1
 FRONTEND_ORIGIN=http://127.0.0.1
@@ -1574,8 +1590,28 @@ if [[ "${WEB_PORT}" == "80" ]]; then
 else
   export FRONTEND_ORIGIN="http://${SERVER_ADDRESS}:${WEB_PORT}"
 fi
-export CMDB_PUBLIC_BASE_URL="http://${SERVER_ADDRESS}:${API_PORT}"
-export CMDB_AGENT_BASE_URL="${CMDB_PUBLIC_BASE_URL}"
+export CMDB_AGENT_BASE_URL="http://${SERVER_ADDRESS}:${API_PORT}"
+export CMDB_PUBLIC_BASE_URL="${CMDB_AGENT_BASE_URL}"
+rdp_origin="http://${SERVER_ADDRESS}:${GUACAMOLE_PORT}"
+[[ "${HTTPS_ENABLED:-false}" =~ ^(true|false)$ ]] || die "HTTPS_ENABLED 只能是 true 或 false。"
+if [[ "${HTTPS_ENABLED:-false}" == true ]]; then
+  export HTTPS_PORT="${HTTPS_PORT:-443}"
+  [[ "${HTTPS_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( HTTPS_PORT <= 65535 && HTTPS_PORT != 10#${WEB_PORT} )) || die "HTTPS_PORT 必须是 1–65535 之间的端口，并与 HTTP 端口不同。"
+  for key in HTTPS_CERT_FILE HTTPS_KEY_FILE; do
+    path="${!key:-}"
+    [[ -n "${path}" ]] || die "请在 .env 中配置 ${key}。"
+    [[ "${path}" == /* ]] || path="${BASE_DIR}/${path}"
+    [[ -f "${path}" && -r "${path}" ]] || die "${key} 指定的文件不存在或不可读。"
+    export "${key}=${path}"
+  done
+  cert_public="$(openssl x509 -in "${HTTPS_CERT_FILE}" -pubkey -noout)" || die "无法读取 PEM 证书。"
+  key_public="$(openssl pkey -in "${HTTPS_KEY_FILE}" -passin pass: -pubout)" || die "需要可读取的无口令 PEM 私钥。"
+  [[ "${cert_public}" == "${key_public}" ]] || die "HTTPS 私钥与证书不匹配。"
+  FRONTEND_ORIGIN="https://${SERVER_ADDRESS}"
+  [[ "${HTTPS_PORT}" == 443 ]] || FRONTEND_ORIGIN+=":${HTTPS_PORT}"
+  CMDB_PUBLIC_BASE_URL="${FRONTEND_ORIGIN}"
+  rdp_origin="${FRONTEND_ORIGIN}"
+fi
 export CMDB_AGENT_VICTORIAMETRICS_URL="http://${SERVER_ADDRESS}:${VICTORIAMETRICS_PORT}"
 export CMDB_AGENT_METRICS_PUSH_URL="${CMDB_AGENT_VICTORIAMETRICS_URL}"
 

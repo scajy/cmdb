@@ -156,3 +156,16 @@ docker logs --tail 100 cmdb-api
 停止服务并保留数据，执行 `docker compose --env-file .env stop`。
 
 升级前备份数据库、持久化数据和 `.env`，保留原密码、密钥以及数据目录中的 `.cmdb-credential-secret`。更新部署文件后，保持 `FORCE_IMPORT=false`，将安装命令中的版本换成目标镜像标签再运行。曾挂载自定义授权公钥的实例，升级时需选用内置同一公钥的 API 镜像。
+
+### 使用 HTTPS 域名部署
+
+把域名解析到部署服务器。首次安装可先复制 `.env.example` 为 `.env`，已有部署直接编辑原 `.env`。将域名对应的 PEM 完整证书链和无口令私钥放在部署目录的 `certs/` 下，取消以下配置的注释：
+
+```dotenv
+HTTPS_ENABLED=true
+HTTPS_PORT=443
+HTTPS_CERT_FILE=./certs/fullchain.pem
+HTTPS_KEY_FILE=./certs/privkey.pem
+```
+
+运行 `./start.sh v2.0.0 cmdb.example.com 80`（替换版本和域名）。第三个参数是 HTTP 端口。启用后，该端口会跳转到 HTTPS；网页终端和 Windows 远程桌面通过同一域名访问。升级已有站点时，请在「基本设置」核对「当前站点 URL」。更换证书后重新运行原部署命令。保持这四行注释即可使用默认 HTTP。
