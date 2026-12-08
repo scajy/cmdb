@@ -121,6 +121,7 @@ usage() {
   printf '用法: %s <version> <ip> [web_port] [auto|amd64|arm64]\n' "${script_name}"
   printf '\n参数说明:\n'
   printf '  version   - API、Web 镜像版本（例如: v1.0.0）\n'
+  printf '  更换 HTTPS 证书后运行：%s reload-cert\n' "${script_name}"
   printf '  ip        - 服务器 IP 地址或域名（例如: 192.168.1.100、cmdb.example.com）\n'
   printf '  web_port  - 前端访问端口（可选，默认: 80）\n'
   printf '  platform  - 可选：auto（默认）、amd64、arm64\n'
@@ -1247,6 +1248,65 @@ import_database() {
   date '+%Y-%m-%d %H:%M:%S' > "${IMPORT_MARKER}"
 }
 
+validate_https_files() {
+  local key path cert_public key_public
+  export HTTPS_PORT="${HTTPS_PORT:-443}"
+  [[ "${HTTPS_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( HTTPS_PORT <= 65535 && HTTPS_PORT != 10#${WEB_PORT} )) || die "HTTPS_PORT 必须是 1–65535 之间的端口，并与 HTTP 端口不同。"
+  for key in HTTPS_CERT_FILE HTTPS_KEY_FILE; do
+    path="${!key:-}"
+    [[ -n "${path}" ]] || die "请在 .env 中配置 ${key}。"
+    [[ "${path}" == /* ]] || path="${BASE_DIR}/${path}"
+    [[ -f "${path}" && -r "${path}" ]] || die "${key} 指定的文件不存在或不可读。"
+    export "${key}=${path}"
+  done
+  cert_public="$(openssl x509 -in "${HTTPS_CERT_FILE}" -pubkey -noout)" || die "无法读取 PEM 证书。"
+  key_public="$(openssl pkey -in "${HTTPS_KEY_FILE}" -passin pass: -pubout)" || die "需要可读取的无口令 PEM 私钥。"
+  [[ "${cert_public}" == "${key_public}" ]] || die "HTTPS 私钥与证书不匹配。"
+}
+
+reload_site_certificate() {
+  cd "${BASE_DIR}"
+  [[ -f "${ENV_FILE}" ]] || die "请先完成 HTTPS 部署。"
+  source "${ENV_FILE}"
+  [[ "${HTTPS_ENABLED:-false}" == true && "${FRONTEND_ORIGIN:-}" == https://* ]] || die "请先用常规部署命令启用 HTTPS。"
+  validate_https_files
+  openssl x509 -in "${HTTPS_CERT_FILE}" -checkend 0 -noout >/dev/null || die "新证书已过期。"
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_COMMAND=(docker compose)
+  else
+    command -v docker-compose >/dev/null || die "找不到 Docker Compose。"
+    COMPOSE_COMMAND=(docker-compose)
+  fi
+  local expected served container_id attempt
+  expected="$(openssl x509 -in "${HTTPS_CERT_FILE}" -noout -sha256 -fingerprint)"
+  container_id="$(compose_cmd ps -q cmdb-web)"
+  [[ -n "${container_id}" ]] || die "当前部署没有运行中的 cmdb-web。"
+  # A renewal tool can atomically replace either source file. Single-file
+  # bind mounts then still point at the old inode until Web is recreated.
+  if docker exec "${container_id}" cat /etc/nginx/tls/fullchain.pem | cmp -s - "${HTTPS_CERT_FILE}" &&
+     docker exec "${container_id}" cat /etc/nginx/tls/privkey.pem | cmp -s - "${HTTPS_KEY_FILE}"; then
+    docker exec "${container_id}" nginx -t && docker exec "${container_id}" nginx -s reload || die "Nginx 校验或重载失败。"
+  else
+    compose_cmd up -d --no-deps --force-recreate cmdb-web || die "Web 容器重新挂载证书失败。"
+  fi
+  for ((attempt=0; attempt<15; attempt++)); do
+    served="$({ openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" -servername "${SERVER_IP}" </dev/null 2>/dev/null || true; } |
+      openssl x509 -noout -sha256 -fingerprint 2>/dev/null)" || served=""
+    if [[ "${served}" == "${expected}" ]]; then
+      success "已验证 HTTPS 入口正在使用指定证书。"
+      return
+    fi
+    sleep 1
+  done
+  die "HTTPS 入口未返回指定证书，请检查 cmdb-web 日志。"
+}
+
+if [[ "${1:-}" == reload-cert ]]; then
+  (( $# == 1 )) || die "用法：./start.sh reload-cert"
+  reload_site_certificate
+  exit 0
+fi
+
 if (( $# < 2 )); then
   printf '%s错误：参数不足%s\n' "${COLOR_RED}" "${COLOR_RESET}" >&2
   usage
@@ -1261,77 +1321,190 @@ fi
 [[ "${SERVER_ADDRESS}" =~ ^[A-Za-z0-9.-]+$ ]] || die "服务器地址只能是 IPv4 或域名，不能包含协议、路径或空白字符。"
 [[ "${REQUESTED_WEB_PORT}" =~ ^[0-9]+$ ]] || die "前端端口必须是数字。"
 (( REQUESTED_WEB_PORT >= 1 && REQUESTED_WEB_PORT <= 65535 )) || die "前端端口范围必须是 1-65535。"
+write_default_env() {
+  cat <<'CMDB_DEFAULT_ENV'
+# 首次安装先设置管理员密码，按需修改数据目录和 HTTPS。脚本会根据启动参数填写访问地址。
+# 密码和密钥可保留模板中的 AUTO 标记，首次启动会生成本机专用值。升级请沿用原 .env。
+# 商业授权在平台的「系统设置 → 授权管理」中激活。下面的认证密钥用于登录、远程连接和 Agent 通信。
+
+# —— 安装位置和数据 ——
+# 同一套 CMDB 在 Docker Compose 中使用的项目名。单套部署保留 go-cmdb，升级时沿用原名，以便找到原来的卷。
+COMPOSE_PROJECT_NAME=go-cmdb
+# 数据保存在服务器上的哪个目录。默认 /data；如已挂载数据盘，可在首次安装前填绝对路径，例如 /mnt/cmdb。升级时沿用原目录。
+CMDB_DATA_DIR=/data
+# 脚本准备数据目录时使用的 Linux 权限，填四位八进制数。默认 0777 允许所有本机用户读写；收紧权限时需确保容器账号仍能写入。
+CMDB_DATA_DIR_MODE=0777
+
+# —— 镜像和处理器架构 ——
+# 提供后台接口的镜像地址。运行 start.sh 时会按第一个参数选择版本；升级 API 请改启动命令中的版本号。
+CMDB_API_IMAGE=cmdb-api:local
+# 提供网页界面的镜像地址。运行 start.sh 时与 API 一起按第一个参数选择版本。
+CMDB_WEB_IMAGE=cmdb-web:local
+# 容器运行在哪种处理器上。普通安装留空自动识别；需要指定时，Intel/AMD 64 位选 amd64，ARM 64 位选 arm64。启动命令第四个参数优先。
+DEPLOY_PLATFORM=
+# 网页 Windows 远程桌面网关使用的处理器架构。留空跟随部署架构；仅在该镜像需要其他架构时单独填写。
+CMDB_WIN_PLATFORM=
+# 流水线执行构建任务时使用的处理器架构。留空跟随部署架构；仅在构建环境需要其他架构时单独填写。
+CMDB_RUNNER_PLATFORM=
+# 启动时是否拉取 API 和 Web 镜像。true 会拉取；false 复用本地同架构镜像，本地缺失或架构不匹配时仍会拉取。
+PULL_BUSINESS_IMAGES=true
+# 对支持重试的 Docker 操作，最多尝试几次。默认 3 次，镜像仓库网络偶尔中断时可适当增加。
+DOCKER_RETRY_COUNT=3
+
+# —— 浏览器、Agent 和监控服务的地址 ——
+# 用户打开网页时连接的 HTTP 端口。由 start.sh 第三个参数写入，例如命令末尾填 8080。启用 HTTPS 后，此端口负责跳转。
+WEB_PORT=80
+# 平台后端接口在服务器上的端口。一键部署固定使用 3000；修改网页入口请调整 WEB_PORT 或 HTTPS_PORT。
+API_PORT=3000
+# 用户和 Agent 能访问的服务器 IP 或域名。由 start.sh 第二个参数写入，例如 cmdb.example.com；命令参数中只填地址。
+SERVER_IP=127.0.0.1
+# 浏览器访问平台的完整地址，由脚本生成。启用 HTTPS 后类似 https://cmdb.example.com，自定义端口会体现在地址中。
+FRONTEND_ORIGIN=http://127.0.0.1
+# 平台生成对外链接时使用的地址。由脚本生成，HTTP 部署默认指向 API，启用 HTTPS 时指向 HTTPS 入口。
+CMDB_PUBLIC_BASE_URL=http://127.0.0.1:3000
+# 被管理主机上的 Agent 连接平台 API 的地址。脚本按服务器地址和 3000 端口生成；需要从 Agent 所在网络访问。
+CMDB_AGENT_BASE_URL=http://127.0.0.1:3000
+# Agent 访问指标存储 VictoriaMetrics 的地址。脚本按部署地址和 8428 端口生成。跨主机推送时，该地址需从 Agent 所在网络可达。
+CMDB_AGENT_VICTORIAMETRICS_URL=http://127.0.0.1:8428
+# Agent 采用直推模式时往哪里发送指标。脚本从上面的 VictoriaMetrics 地址生成，通常无需单独填写。
+CMDB_AGENT_METRICS_PUSH_URL=http://127.0.0.1:8428
+# 平台后端从哪里读取指标。随包部署保留容器服务地址；若使用独立 VictoriaMetrics，填后端能访问且存有这些指标的地址。
+CMDB_VICTORIAMETRICS_QUERY_URL=http://victoriametrics:8428
+# 日志服务 VictoriaLogs 的访问地址。使用随包服务时可留空，脚本按部署地址和 9428 端口生成；外部服务填完整 URL。
+CMDB_VICTORIALOGS_URL=
+# 后端把访问日志写到哪里。默认按部署配置选择日志服务；如后端需通过单独的内网地址写入，取消注释并填写完整 URL。
+# CMDB_VICTORIALOGS_WRITE_URL=http://victorialogs:9428
+# 日志端口在服务器的哪张网卡接收连接。0.0.0.0 表示所有 IPv4 网卡；如只需内网采集，填 Agent 能访问的本机内网 IP。
+VICTORIALOGS_BIND_IP=0.0.0.0
+
+# —— CMDB 的 MySQL 数据库 ——
+# 存放 CMDB 业务表的数据库名称。随包数据库使用 go-cmdb；升级时填已有库名。
+MYSQL_DATABASE=go-cmdb
+# 平台 API 登录 MySQL 使用的业务账号。默认 cmdb；已有部署应与数据库内的账号一致。
+MYSQL_USER=cmdb
+# 数据库管理员 root 的密码，安装脚本初始化和维护数据库时使用。首次可保留 AUTO 标记生成随机密码；升级沿用原密码。
+MYSQL_ROOT_PASSWORD=cmdb-mysql-root-AUTO
+# 平台 API 用 MYSQL_USER 登录数据库时的密码。首次可自动生成；已有部署改密码时需同时更新数据库账号。
+MYSQL_PASSWORD=cmdb-mysql-AUTO
+# 启动时最多等待数据库几秒。300 表示 5 分钟；磁盘较慢或数据库恢复时间较长时可调大。
+MYSQL_START_TIMEOUT_SECONDS=300
+
+# —— Redis 缓存 ——
+# 平台连接 Redis 缓存的密码。首次可保留 AUTO 标记自动生成；升级沿用原值。
+REDIS_PASSWORD=cmdb-redis-AUTO
+# 平台读写 Redis 的逻辑库编号。随包 Redis 保留 0；切换编号会读到另一组缓存。
+REDIS_DB=0
+
+# —— SonarQube 代码质量检查 ——
+# SonarQube 连接自己数据库时使用的主机名。随包部署保留 sonarqube-db，Docker 会解析这个服务名。
+SONARQUBE_POSTGRES_HOST=sonarqube-db
+# SonarQube 连接 PostgreSQL 的端口。随包数据库监听 5432，默认保留。
+SONARQUBE_POSTGRES_PORT=5432
+# 保存 SonarQube 项目和分析结果的数据库名称。默认 sonar，升级时沿用。
+SONARQUBE_POSTGRES_DB=sonar
+# 随包 PostgreSQL 的主版本。一键部署脚本固定写入 15；数据库跨主版本升级需要迁移数据。
+SONARQUBE_POSTGRES_MAJOR_VERSION=15
+# SonarQube 登录 PostgreSQL 的业务账号。默认 sonar，已有库应与数据库内账号一致。
+SONARQUBE_POSTGRES_USER=sonar
+# 上述账号的数据库密码。新装可保留 AUTO 标记；升级用已有密码，确保 SonarQube 能读到原来的分析结果。
+SONARQUBE_POSTGRES_PASSWORD=cmdb-sonar-AUTO
+# SonarQube 数据库文件存放的位置。留空使用数据根目录下的 sonarqube-postgres；迁移已有数据库时填原目录或原命名卷。
+SONARQUBE_POSTGRES_DATA_SOURCE=
+# 使用 Docker 管理的命名卷时填写卷名。沿用已有卷时须与其名称一致；使用默认宿主机目录时通常无需修改。
+SONARQUBE_POSTGRES_VOLUME_NAME=go-cmdb_cmdb-sonarqube-postgres-data
+# PostgreSQL 挂载宿主机目录时附加的选项。通常留空；需要 SELinux 私有标签时可填 :Z。命名卷须留空。
+SONARQUBE_POSTGRES_VOLUME_SUFFIX=
+# PostgreSQL 容器启动时使用的安全选项。默认 seccomp=unconfined，表示不应用 seccomp 系统调用过滤；有容器安全策略时按其配置。
+SONARQUBE_POSTGRES_SECURITY_OPT=seccomp=unconfined
+# SonarQube 数据和日志目录的 SELinux 挂载标签。默认 Z 表示容器私用标签，此处只填标签字母。
+SONARQUBE_VOLUME_SELINUX_LABEL=Z
+# 搜索服务需要的宿主机内核参数，限制单个进程最多可用的内存映射区域数。默认 1048576；脚本要求至少 262144。
+SONARQUBE_VM_MAX_MAP_COUNT=1048576
+# 是否把上面的内核参数保存到系统配置。true 会写入配置文件，便于重启后恢复；false 跳过持久化。
+SONARQUBE_SYSCTL_PERSIST=true
+# 开启持久化时写入哪个宿主机文件。通常保留默认的 sysctl.d 路径；自定义时填写绝对路径。
+SONARQUBE_SYSCTL_FILE=/etc/sysctl.d/99-cmdb-sonarqube.conf
+# 是否跳过 SonarQube 内置搜索服务的启动检查。默认 false 会执行检查；正式部署建议保留。
+SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=false
+
+# —— 容器网络 ——
+# API、Web 和数据库等容器相互通信使用的 Docker 网络名。默认 go-cmdb_cmdb-net，升级时沿用。
+CMDB_NETWORK_NAME=go-cmdb_cmdb-net
+
+# —— 初始化数据和管理员 ——
+# 是否由启动脚本导入初始化 SQL。true 会在新库导入，已有用户表时通常跳过；自行准备数据库时可设 false。
+AUTO_IMPORT_ON_START=true
+# 即使已有用户表也重新导入初始化 SQL。默认 false；开启可能覆盖已有业务数据，仅在明确需要重建时使用。
+FORCE_IMPORT=false
+# 导入初始化 SQL 后是否只保留 admin。true 会删除此次导入的其他用户；若要保留这些用户，首次导入前设为 false。
+KEEP_ONLY_ADMIN=true
+# 平台网页的初始管理员密码，登录账号为 admin。正式安装前请把默认值改成自己的密码。
+ADMIN_PASSWORD=admin
+# 初始化 admin 时使用的联系邮箱。可留空；初始化脚本创建该账号时可使用默认占位邮箱。
+ADMIN_EMAIL=
+# 初始化 admin 时使用的联系电话。无需填写联系方式时留空。
+ADMIN_PHONE=
+# 导入后校准管理员时是否重设已有 admin 密码。true 使用 ADMIN_PASSWORD；false 保留已有的非空密码。普通升级跳过导入时不会据此重置密码。
+RESET_ADMIN_PASSWORD_AFTER_BOOT=true
+
+# —— 登录、凭据和网页远程桌面 ——
+# 平台为网页登录令牌签名的密钥。新装可自动生成，升级沿用；更换后原登录令牌将无法通过验证。
+JWT_SECRET=cmdb-jwt-AUTO
+# 加密平台保存的凭据，例如远程主机的连接密码。新装可自动生成，须与数据库一起备份；直接更换可能导致旧凭据无法解密。
+CREDENTIAL_SECRET=cmdb-credential-AUTO
+# 平台签发的登录令牌能使用多少分钟。默认 1440，即 24 小时；需要缩短登录有效期时可调小。
+JWT_TTL_MINUTES=1440
+# 平台和 Windows 网页远程桌面网关共享的认证密钥，用于建立远程连接。新装保留 AUTO 即可；手动设置需 32 个十六进制字符。
+BROWSER_RDP_JSON_AUTH_SECRET=AUTO
+# Windows 网页远程桌面连接凭证的有效秒数。300 表示 5 分钟，用于远程连接的认证流程。
+BROWSER_RDP_SESSION_TTL_SECONDS=300
+
+# —— 主机 Agent ——
+# Agent 向平台上报心跳时出示的令牌。新装可自动生成；更改时需同步更新已部署的 Agent。
+CMDB_AGENT_HEARTBEAT_TOKEN=cmdb-agent-AUTO
+# Agent 每隔多久向平台报告在线状态。30s 表示 30 秒；使用带时间单位的值。
+CMDB_AGENT_HEARTBEAT_INTERVAL=30s
+# Agent 每隔多久采集一次 CPU、内存等主机指标。15s 表示 15 秒；调小会提高采集频率。
+CMDB_AGENT_COLLECT_INTERVAL=15s
+
+# —— 可选 HTTPS ——
+# 是否由随包 Web 服务提供 HTTPS。默认注释表示关闭；启用时取消本组四个配置项的注释，填好证书后运行 start.sh。
+# HTTPS_ENABLED=true
+# 浏览器访问 HTTPS 使用的端口。默认 443；改成 8443 时用 https://域名:8443 访问。须与 HTTP 入口端口不同。
+# HTTPS_PORT=443
+# 填域名对应的 PEM 完整证书链路径，例如 ./certs/fullchain.pem。相对路径从部署目录算起。
+# HTTPS_CERT_FILE=./certs/fullchain.pem
+# 填与上述证书配对的无口令 PEM 私钥路径，例如 ./certs/privkey.pem。私钥文件由部署者提供并妥善保管。
+# HTTPS_KEY_FILE=./certs/privkey.pem
+CMDB_DEFAULT_ENV
+}
+
+annotate_env_settings() (
+  local tmp
+  tmp="$(mktemp "${ENV_FILE}.notes.XXXXXX")"
+  trap 'rm -f "${tmp}"' EXIT
+  write_default_env | awk '
+    function key(line) {
+      sub(/^#[[:space:]]*/, "", line)
+      if (line !~ /^[A-Z][A-Z0-9_]*=/) return ""
+      sub(/=.*/, "", line)
+      return line
+    }
+    NR == FNR { k = key($0); if (k != "") notes[k] = prev; prev = $0; next }
+    { k = key($0); if (k in notes && last != notes[k]) print notes[k]; print; last = $0 }
+  ' - "${ENV_FILE}" > "${tmp}"
+  if ! cmp -s "${tmp}" "${ENV_FILE}"; then
+    mv -f "${tmp}" "${ENV_FILE}"
+  fi
+)
+
 initialize_env_defaults() (
   umask 077
   local template="${BASE_DIR}/.env.example"
   if [[ ! -f "${template}" ]]; then
     template="$(mktemp)"
     trap 'rm -f -- "${template}"' EXIT
-    cat > "${template}" <<'CMDB_DEFAULT_ENV'
-COMPOSE_PROJECT_NAME=go-cmdb
-CMDB_DATA_DIR=/data
-CMDB_DATA_DIR_MODE=0777
-CMDB_API_IMAGE=cmdb-api:local
-CMDB_WEB_IMAGE=cmdb-web:local
-DEPLOY_PLATFORM=
-CMDB_WIN_PLATFORM=
-CMDB_RUNNER_PLATFORM=
-PULL_BUSINESS_IMAGES=true
-DOCKER_RETRY_COUNT=3
-WEB_PORT=80
-# 可选 HTTPS：取消以下四行注释，按域名配置 PEM 证书链和私钥。
-# 相对路径以部署目录为准。HTTP 端口会自动跳转到 HTTPS。
-# HTTPS_ENABLED=true
-# HTTPS_PORT=443
-# HTTPS_CERT_FILE=./certs/fullchain.pem
-# HTTPS_KEY_FILE=./certs/privkey.pem
-API_PORT=3000
-SERVER_IP=127.0.0.1
-FRONTEND_ORIGIN=http://127.0.0.1
-CMDB_PUBLIC_BASE_URL=http://127.0.0.1:3000
-CMDB_AGENT_BASE_URL=http://127.0.0.1:3000
-CMDB_AGENT_VICTORIAMETRICS_URL=http://127.0.0.1:8428
-CMDB_VICTORIAMETRICS_QUERY_URL=http://victoriametrics:8428
-CMDB_VICTORIALOGS_URL=
-VICTORIALOGS_BIND_IP=0.0.0.0
-MYSQL_DATABASE=go-cmdb
-MYSQL_USER=cmdb
-MYSQL_ROOT_PASSWORD=cmdb-mysql-root-AUTO
-MYSQL_PASSWORD=cmdb-mysql-AUTO
-MYSQL_START_TIMEOUT_SECONDS=300
-REDIS_PASSWORD=cmdb-redis-AUTO
-REDIS_DB=0
-SONARQUBE_POSTGRES_HOST=sonarqube-db
-SONARQUBE_POSTGRES_PORT=5432
-SONARQUBE_POSTGRES_DB=sonar
-SONARQUBE_POSTGRES_USER=sonar
-SONARQUBE_POSTGRES_PASSWORD=cmdb-sonar-AUTO
-SONARQUBE_POSTGRES_DATA_SOURCE=
-SONARQUBE_POSTGRES_VOLUME_NAME=go-cmdb_cmdb-sonarqube-postgres-data
-SONARQUBE_POSTGRES_VOLUME_SUFFIX=
-SONARQUBE_POSTGRES_SECURITY_OPT=seccomp=unconfined
-SONARQUBE_VOLUME_SELINUX_LABEL=Z
-SONARQUBE_VM_MAX_MAP_COUNT=1048576
-SONARQUBE_SYSCTL_PERSIST=true
-SONARQUBE_SYSCTL_FILE=/etc/sysctl.d/99-cmdb-sonarqube.conf
-SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=false
-CMDB_NETWORK_NAME=go-cmdb_cmdb-net
-AUTO_IMPORT_ON_START=true
-FORCE_IMPORT=false
-KEEP_ONLY_ADMIN=true
-ADMIN_PASSWORD=admin
-ADMIN_EMAIL=
-ADMIN_PHONE=
-RESET_ADMIN_PASSWORD_AFTER_BOOT=true
-JWT_SECRET=cmdb-jwt-AUTO
-CREDENTIAL_SECRET=cmdb-credential-AUTO
-JWT_TTL_MINUTES=1440
-BROWSER_RDP_JSON_AUTH_SECRET=AUTO
-BROWSER_RDP_SESSION_TTL_SECONDS=300
-CMDB_AGENT_HEARTBEAT_TOKEN=cmdb-agent-AUTO
-CMDB_AGENT_HEARTBEAT_INTERVAL=30s
-CMDB_AGENT_COLLECT_INTERVAL=15s
-CMDB_DEFAULT_ENV
+    write_default_env > "${template}"
   fi
   initialize_env_from_template "${template}"
 )
@@ -1496,7 +1669,23 @@ else
 fi
 
 
+append_missing_https_examples() {
+  local example key added=false
+  for example in HTTPS_ENABLED=true HTTPS_PORT=443 HTTPS_CERT_FILE=./certs/fullchain.pem HTTPS_KEY_FILE=./certs/privkey.pem; do
+    key="${example%%=*}"
+    if grep -Eq "^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?${key}=" "${ENV_FILE}"; then
+      continue
+    fi
+    if [[ "${added}" == false ]]; then
+      printf '\n# 可选 HTTPS：取消所需配置的注释，证书路径相对于部署目录。\n' >> "${ENV_FILE}"
+      added=true
+    fi
+    printf '# %s\n' "${example}" >> "${ENV_FILE}"
+  done
+}
+
 initialize_env_defaults
+append_missing_https_examples
 
 # shellcheck disable=SC1090
 source "${ENV_FILE}"
@@ -1595,18 +1784,7 @@ export CMDB_PUBLIC_BASE_URL="${CMDB_AGENT_BASE_URL}"
 rdp_origin="http://${SERVER_ADDRESS}:${GUACAMOLE_PORT}"
 [[ "${HTTPS_ENABLED:-false}" =~ ^(true|false)$ ]] || die "HTTPS_ENABLED 只能是 true 或 false。"
 if [[ "${HTTPS_ENABLED:-false}" == true ]]; then
-  export HTTPS_PORT="${HTTPS_PORT:-443}"
-  [[ "${HTTPS_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] && (( HTTPS_PORT <= 65535 && HTTPS_PORT != 10#${WEB_PORT} )) || die "HTTPS_PORT 必须是 1–65535 之间的端口，并与 HTTP 端口不同。"
-  for key in HTTPS_CERT_FILE HTTPS_KEY_FILE; do
-    path="${!key:-}"
-    [[ -n "${path}" ]] || die "请在 .env 中配置 ${key}。"
-    [[ "${path}" == /* ]] || path="${BASE_DIR}/${path}"
-    [[ -f "${path}" && -r "${path}" ]] || die "${key} 指定的文件不存在或不可读。"
-    export "${key}=${path}"
-  done
-  cert_public="$(openssl x509 -in "${HTTPS_CERT_FILE}" -pubkey -noout)" || die "无法读取 PEM 证书。"
-  key_public="$(openssl pkey -in "${HTTPS_KEY_FILE}" -passin pass: -pubout)" || die "需要可读取的无口令 PEM 私钥。"
-  [[ "${cert_public}" == "${key_public}" ]] || die "HTTPS 私钥与证书不匹配。"
+  validate_https_files
   FRONTEND_ORIGIN="https://${SERVER_ADDRESS}"
   [[ "${HTTPS_PORT}" == 443 ]] || FRONTEND_ORIGIN+=":${HTTPS_PORT}"
   CMDB_PUBLIC_BASE_URL="${FRONTEND_ORIGIN}"
@@ -1649,6 +1827,7 @@ update_env_value CMDB_PUBLIC_BASE_URL "${CMDB_PUBLIC_BASE_URL}"
 update_env_value CMDB_AGENT_BASE_URL "${CMDB_AGENT_BASE_URL}"
 update_env_value CMDB_AGENT_VICTORIAMETRICS_URL "${CMDB_AGENT_VICTORIAMETRICS_URL}"
 update_env_value CMDB_AGENT_METRICS_PUSH_URL "${CMDB_AGENT_METRICS_PUSH_URL}"
+annotate_env_settings
 success ".env 文件已更新"
 
 step 2 "更新 runtime/config.yaml 文件"

@@ -118,11 +118,11 @@
 
 ## 在线演示
 
-演示地址：待补充。
+| 登录地址 | 演示账号 | 密码 |
+| --- | --- | --- |
+| [打开演示站登录页](https://demo.scajy.cn/login) | `test` | `DemoTest#2026` |
 
-| 登录账号 | 密码 |
-| --- | --- |
-| `test` | `test123` |
+使用演示账号可只读浏览示例数据。自行部署时，首次安装仅创建超级管理员 `admin`，初始密码由部署目录下的 `.env` 中的 `ADMIN_PASSWORD` 指定。
 
 ## 一键部署
 
@@ -132,7 +132,7 @@
 sudo bash ./start.sh v2.0.0 192.0.2.10 80
 ```
 
-将 `192.0.2.10` 换成用户和 Agent 能访问的服务器 IP 或域名，`80` 为 Web 端口。首次安装直接运行命令，脚本会生成仅部署用户可读写的 `.env` 和本机专用的服务密码、密钥。脚本准备 Docker 和 Compose、拉取镜像并初始化新库。启动成功后访问终端打印的 Web 地址。私有镜像仓库需要先登录；ARM64 主机需要能运行 AMD64 的 MySQL 5.7 镜像。
+将 `192.0.2.10` 换成用户和 Agent 能访问的服务器 IP 或域名，`80` 为 Web 端口。发布包解压后即可编辑部署目录的 `.env`。使用默认 HTTP 时直接运行命令，首次启动会生成本机专用的服务密码和密钥。脚本准备 Docker 和 Compose、拉取镜像并初始化新库。启动成功后访问终端打印的 Web 地址。私有镜像仓库需要先登录；ARM64 主机需要能运行 AMD64 的 MySQL 5.7 镜像。
 
 ## 自建环境配置、健康检查与升级
 
@@ -155,11 +155,11 @@ docker logs --tail 100 cmdb-api
 
 停止服务并保留数据，执行 `docker compose --env-file .env stop`。
 
-升级前备份数据库、持久化数据和 `.env`，保留原密码、密钥以及数据目录中的 `.cmdb-credential-secret`。更新部署文件后，保持 `FORCE_IMPORT=false`，将安装命令中的版本换成目标镜像标签再运行。曾挂载自定义授权公钥的实例，升级时需选用内置同一公钥的 API 镜像。
+升级前备份数据库、持久化数据和 `.env`，保留原密码、密钥以及数据目录中的 `.cmdb-credential-secret`。将发布包解压到已有部署目录时，使用 `tar --exclude=.env -xzf cmdb-docker.tar.gz` 保留原配置。更新部署文件后，保持 `FORCE_IMPORT=false`，将安装命令中的版本换成目标镜像标签再运行。曾挂载自定义授权公钥的实例，升级时需选用内置同一公钥的 API 镜像。
 
 ### 使用 HTTPS 域名部署
 
-把域名解析到部署服务器。首次安装可先复制 `.env.example` 为 `.env`，已有部署直接编辑原 `.env`。将域名对应的 PEM 完整证书链和无口令私钥放在部署目录的 `certs/` 下，取消以下配置的注释：
+把域名解析到部署服务器。首次安装直接编辑发布包内的 `.env`。将域名对应的 PEM 完整证书链和无口令私钥放在部署目录的 `certs/` 下，取消以下配置的注释：
 
 ```dotenv
 HTTPS_ENABLED=true
@@ -168,4 +168,4 @@ HTTPS_CERT_FILE=./certs/fullchain.pem
 HTTPS_KEY_FILE=./certs/privkey.pem
 ```
 
-运行 `./start.sh v2.0.0 cmdb.example.com 80`（替换版本和域名）。第三个参数是 HTTP 端口。启用后，该端口会跳转到 HTTPS；网页终端和 Windows 远程桌面通过同一域名访问。升级已有站点时，请在「基本设置」核对「当前站点 URL」。更换证书后重新运行原部署命令。保持这四行注释即可使用默认 HTTP。
+运行 `./start.sh v2.0.0 cmdb.example.com 80`（替换版本和域名）。第三个参数是 HTTP 端口。启用后，该端口会跳转到 HTTPS；网页终端和 Windows 远程桌面通过同一域名访问。升级已有站点时，请在「基本设置」核对「当前站点 URL」。替换证书和私钥后，运行 `./start.sh reload-cert`。脚本校验证书与私钥，热重载 Nginx；挂载仍指向旧文件时仅重建 Web 容器，并核对 HTTPS 入口的证书指纹。保持这四行注释即可使用默认 HTTP。
